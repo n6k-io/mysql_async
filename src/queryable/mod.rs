@@ -15,9 +15,10 @@ use mysql_common::{
     value::ServerSide,
 };
 
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroU32, sync::Arc};
 
 use self::{
+    cursor::Cursor,
     query_result::QueryResult,
     stmt::Statement,
     transaction::{Transaction, TxStatus},
@@ -186,6 +187,65 @@ pub trait Queryable: Send {
     where
         Q: StatementLike + 's,
         P: Into<Params>;
+
+    /// Opens a server-side cursor over the result of the given query.
+    ///
+    /// Unlike a [`QueryResult`], an open cursor doesn't occupy the connection: other queries may run,
+    /// and other cursors may be opened and fetched, between calls to [`Queryable::fetch_cursor`].
+    ///
+    /// The server computes the whole result, into a temporary table, before this function returns.
+    ///
+    /// Emits [`DriverError::CursorNotOpened`] if there is no cursor for the query. A query that isn't
+    /// known to return columns once prepared (e.g. `EXPLAIN` or `CALL`) isn't executed in this case,
+    /// any other is.
+    ///
+    /// The statement bypasses the statement cache, because the server allows only one open cursor
+    /// per statement. It lives until [`Queryable::close_cursor`] or until the connection is reset.
+    ///
+    /// ```rust
+    /// # use mysql_async::test_misc::get_opts;
+    /// # #[tokio::main]
+    /// # async fn main() -> mysql_async::Result<()> {
+    /// use mysql_async::{prelude::*, *};
+    /// use std::num::NonZeroU32;
+    ///
+    /// let mut conn = Conn::new(get_opts()).await?;
+    /// let count = NonZeroU32::new(2).unwrap();
+    ///
+    /// let query = "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3";
+    /// let mut cursor = conn.open_cursor(query, ()).await?;
+    /// let mut fetched: Vec<Vec<u32>> = Vec::new();
+    /// loop {
+    ///     let rows = conn.fetch_cursor(&mut cursor, count).await?;
+    ///     fetched.push(rows.collect_and_drop().await?);
+    ///     if fetched.last().unwrap().len() < 2 {
+    ///         break;
+    ///     }
+    /// }
+    /// conn.close_cursor(cursor).await?;
+    ///
+    /// assert_eq!(fetched, [vec![1, 2], vec![3]]);
+    /// # conn.disconnect().await }
+    /// ```
+    fn open_cursor<'a, Q, P>(&'a mut self, query: Q, params: P) -> BoxFuture<'a, Cursor>
+    where
+        Q: AsQuery + 'a,
+        P: Into<Params>;
+
+    /// Fetches at most `count` next rows of the given cursor.
+    ///
+    /// There are no more rows if it gives fewer than `count`. The server closes the cursor then, so
+    /// another fetch is an error.
+    ///
+    /// Rows of an unconsumed result are lost, i.e. the next fetch will start after them.
+    fn fetch_cursor<'a: 's, 's>(
+        &'a mut self,
+        cursor: &'s mut Cursor,
+        count: NonZeroU32,
+    ) -> BoxFuture<'s, QueryResult<'a, 'static, BinaryProtocol>>;
+
+    /// Closes the given cursor along with its statement.
+    fn close_cursor(&mut self, cursor: Cursor) -> BoxFuture<'_, ()>;
 
     /// Performs the given query and collects the first result set.
     ///
@@ -559,6 +619,31 @@ impl Queryable for Conn {
         }
         .boxed()
     }
+
+    fn open_cursor<'a, Q, P>(&'a mut self, query: Q, params: P) -> BoxFuture<'a, Cursor>
+    where
+        Q: AsQuery + 'a,
+        P: Into<Params>,
+    {
+        let params = params.into();
+        async move { self.open_cursor_for(&query.as_query(), params).await }.boxed()
+    }
+
+    fn fetch_cursor<'a: 's, 's>(
+        &'a mut self,
+        cursor: &'s mut Cursor,
+        count: NonZeroU32,
+    ) -> BoxFuture<'s, QueryResult<'a, 'static, BinaryProtocol>> {
+        async move {
+            self.fetch_rows(cursor, count).await?;
+            Ok(QueryResult::new(self))
+        }
+        .boxed()
+    }
+
+    fn close_cursor(&mut self, cursor: Cursor) -> BoxFuture<'_, ()> {
+        async move { self.close_cursor_statement(&cursor.stmt).await }.boxed()
+    }
 }
 
 impl Queryable for Transaction<'_> {
@@ -607,6 +692,26 @@ impl Queryable for Transaction<'_> {
         P: Into<Params> + Send,
     {
         self.0.as_mut().exec_batch(stmt, params_iter)
+    }
+
+    fn open_cursor<'a, Q, P>(&'a mut self, query: Q, params: P) -> BoxFuture<'a, Cursor>
+    where
+        Q: AsQuery + 'a,
+        P: Into<Params>,
+    {
+        self.0.as_mut().open_cursor(query, params)
+    }
+
+    fn fetch_cursor<'a: 's, 's>(
+        &'a mut self,
+        cursor: &'s mut Cursor,
+        count: NonZeroU32,
+    ) -> BoxFuture<'s, QueryResult<'a, 'static, BinaryProtocol>> {
+        self.0.as_mut().fetch_cursor(cursor, count)
+    }
+
+    fn close_cursor(&mut self, cursor: Cursor) -> BoxFuture<'_, ()> {
+        self.0.as_mut().close_cursor(cursor)
     }
 }
 
@@ -658,6 +763,26 @@ impl<'c, 't: 'c> Queryable for Connection<'c, 't> {
         P: Into<Params> + Send,
     {
         self.as_mut().exec_batch(stmt, params_iter)
+    }
+
+    fn open_cursor<'a, Q, P>(&'a mut self, query: Q, params: P) -> BoxFuture<'a, Cursor>
+    where
+        Q: AsQuery + 'a,
+        P: Into<Params>,
+    {
+        self.as_mut().open_cursor(query, params)
+    }
+
+    fn fetch_cursor<'a: 's, 's>(
+        &'a mut self,
+        cursor: &'s mut Cursor,
+        count: NonZeroU32,
+    ) -> BoxFuture<'s, QueryResult<'a, 'static, BinaryProtocol>> {
+        self.as_mut().fetch_cursor(cursor, count)
+    }
+
+    fn close_cursor(&mut self, cursor: Cursor) -> BoxFuture<'_, ()> {
+        self.as_mut().close_cursor(cursor)
     }
 }
 

@@ -9,13 +9,15 @@ use mysql_common::{
     value::Value,
 };
 #[cfg(feature = "tracing")]
-use tracing::info_span;
+use tracing::{field, info_span};
 
 use crate::{
     queryable::{query_result::ResultSetMeta, Protocol},
     BinaryProtocol, Conn, QueryResult, Statement,
 };
 
+#[cfg(feature = "tracing")]
+use super::helpers::record_params;
 use super::Routine;
 
 /// Offset of the cursor type in a `COM_STMT_EXECUTE` packet: it follows the command and the statement id.
@@ -23,7 +25,8 @@ const CURSOR_TYPE_OFFSET: usize = 5;
 
 /// A routine that executes `COM_STMT_EXECUTE` asking for a read-only cursor.
 ///
-/// Evaluates to `false` if the server didn't open one. The result, if any, is pending then.
+/// Evaluates to `false` if the server didn't open one. The rest of the result, if any, is pending
+/// then, and its first row may be lost.
 #[derive(Debug, Clone)]
 pub struct OpenCursorRoutine<'a> {
     stmt: &'a Statement,
@@ -47,9 +50,13 @@ impl Routine<bool> for OpenCursorRoutine<'_> {
             "mysql_async::open_cursor",
             mysql_async.connection.id = conn.id(),
             mysql_async.statement.id = self.stmt.id(),
+            mysql_async.query.params = field::Empty,
         );
 
         let fut = async move {
+            #[cfg(feature = "tracing")]
+            record_params(&self.params);
+
             let stmt_id = self.stmt.id();
             let (request, as_long_data) =
                 ComStmtExecuteRequestBuilder::new(stmt_id).build(&self.params);

@@ -10,9 +10,30 @@ use mysql_common::{
     value::Value,
 };
 
+#[cfg(feature = "tracing")]
+use tracing::{Level, Span};
+
 use crate::{
     error::LocalInfileError, queryable::Protocol, Column, Conn, DriverError, Error, Statement,
 };
+
+/// Helper, that records params of a statement to the current span.
+#[cfg(feature = "tracing")]
+pub(super) fn record_params(params: &[Value]) {
+    if tracing::span_enabled!(Level::DEBUG) {
+        // The params may contain sensitive data. Restrict to DEBUG.
+        // TODO: make more efficient
+        // TODO: use intersperse() once stable
+        let sep = std::iter::repeat(", ");
+        let ps = params
+            .iter()
+            .map(|p| p.as_sql(true))
+            .zip(sep)
+            .map(|(val, sep)| val + sep)
+            .collect::<String>();
+        Span::current().record("mysql_async.query.params", ps);
+    }
+}
 
 impl Conn {
     /// Helper, that sends all `Value::Bytes` in the given list of parameters as long data.
@@ -157,6 +178,8 @@ impl Conn {
                 }
                 .into());
             }
+            // MariaDb omits column definitions, but not the EOF packet.
+            self.read_metadata_eof().await?;
             P::result_set_meta(columns)
         };
         self.set_pending_result(Some(meta))?;
