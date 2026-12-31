@@ -35,10 +35,16 @@ impl Cursor {
 impl Conn {
     /// Helper, that prepares the given query and opens a cursor for it.
     pub(super) async fn open_cursor_for(&mut self, query: &[u8], params: Params) -> Result<Cursor> {
-        let parsed = ParsedNamedParams::parse(query)?;
+        // The parser takes `\` for an escape, even if the session has `NO_BACKSLASH_ESCAPES`, so it may
+        // find names within literals. Without params there are none to look for.
+        let parsed = match &params {
+            Params::Empty => None,
+            _ => Some(ParsedNamedParams::parse(query)?),
+        };
+        let query = parsed.as_ref().map_or(query, |parsed| parsed.query());
         let named_params: Vec<Vec<u8>> = parsed
-            .params()
             .iter()
+            .flat_map(|parsed| parsed.params())
             .map(|name| name.as_ref().to_vec())
             .collect();
         let params =
@@ -50,9 +56,7 @@ impl Conn {
             .into());
         }
 
-        let inner = self
-            .routine(PrepareRoutine::new(parsed.query().into()))
-            .await?;
+        let inner = self.routine(PrepareRoutine::new(query.into())).await?;
         let stmt = Statement::new(inner, named_params);
 
         if usize::from(stmt.num_params()) != params.len() {
@@ -344,6 +348,25 @@ mod test {
                 matches!(&error, Error::Server(e) if e.code == 1421),
                 "{error}"
             );
+            conn.close_cursor(cursor).await?;
+            conn.disconnect().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn query_without_params_is_sent_as_is() -> crate::Result<()> {
+        for opts in opts() {
+            let mut conn = Conn::new(opts).await?;
+            conn.query_drop("SET sql_mode = 'NO_BACKSLASH_ESCAPES'")
+                .await?;
+            let mut cursor = conn.open_cursor(r"SELECT 'a\', ':b'", ()).await?;
+            let row: Vec<(String, String)> = conn
+                .fetch_cursor(&mut cursor, NonZeroU32::MIN)
+                .await?
+                .collect_and_drop()
+                .await?;
+            assert_eq!(row, [(r"a\".to_owned(), ":b".to_owned())]);
             conn.close_cursor(cursor).await?;
             conn.disconnect().await?;
         }
