@@ -5,12 +5,14 @@ use mysql_common::{
     params::Params,
 };
 #[cfg(feature = "tracing")]
-use tracing::{field, info_span, Level, Span};
+use tracing::{field, info_span};
 
 use crate::{
     conn::MAX_STATEMENT_PARAMS, BinaryProtocol, Conn, DriverError, QueryResult, Statement,
 };
 
+#[cfg(feature = "tracing")]
+use super::helpers::record_params;
 use super::Routine;
 
 /// A routine that executes `COM_STMT_EXECUTE`.
@@ -48,19 +50,7 @@ impl Routine<()> for ExecRoutine<'_> {
         let fut = async move {
             let params = params?;
             #[cfg(feature = "tracing")]
-            if tracing::span_enabled!(Level::DEBUG) {
-                // The params may contain sensitive data. Restrict to DEBUG.
-                // TODO: make more efficient
-                // TODO: use intersperse() once stable
-                let sep = std::iter::repeat(", ");
-                let ps = params
-                    .iter()
-                    .map(|p| p.as_sql(true))
-                    .zip(sep)
-                    .map(|(val, sep)| val + sep)
-                    .collect::<String>();
-                Span::current().record("mysql_async.query.params", ps);
-            }
+            record_params(&params);
 
             if params.len() > MAX_STATEMENT_PARAMS {
                 Err(DriverError::StmtParamsNumberExceedsLimit {

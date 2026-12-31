@@ -11,7 +11,7 @@ use futures_util::FutureExt;
 use mysql_common::{
     io::ParseBuf,
     named_params::ParsedNamedParams,
-    packets::{ComStmtClose, StmtPacket},
+    packets::{ComStmtClose, OkPacketDeserializer, OldEofPacket, StmtPacket},
 };
 
 use std::{borrow::Cow, fmt, sync::Arc};
@@ -360,11 +360,22 @@ impl crate::Conn {
             defs.push(ParseBuf(&packet).parse(())?);
         }
 
-        if !self.has_capabilities(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
-            self.read_packet().await?;
-        }
+        self.read_metadata_eof().await?;
 
         Ok(defs)
+    }
+
+    /// Low-level helper, that reads the EOF packet that terminates metadata (if any).
+    pub(crate) async fn read_metadata_eof(&mut self) -> Result<()> {
+        if !self.has_capabilities(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
+            let packet = self.read_packet().await?;
+            let eof = ParseBuf(&packet)
+                .parse::<OkPacketDeserializer<OldEofPacket>>(self.capabilities())?
+                .into_inner();
+            self.set_status(eof.status_flags());
+        }
+
+        Ok(())
     }
 
     /// Helper, that retrieves `Statement` from `StatementLike`.

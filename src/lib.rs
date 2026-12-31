@@ -77,10 +77,11 @@
 //!
 //! *   `tracing` – enables instrumentation via `tracing` package.
 //!
-//!     Primary operations (`query`, `prepare`, `exec`) are instrumented at `INFO` level.
+//!     Primary operations (`query`, `prepare`, `exec`, `open_cursor`, `fetch_cursor`) are
+//!     instrumented at `INFO` level.
 //!     Remaining operations, incl. `get_conn`, are instrumented at `DEBUG` level.
-//!     Also at `DEBUG`, the SQL queries and parameters are added to the `query`, `prepare`
-//!     and `exec` spans. Also some internal queries are instrumented at `TRACE` level.
+//!     Also at `DEBUG`, the SQL queries and parameters are added to the `query`, `prepare`,
+//!     `exec` and `open_cursor` spans. Also some internal queries are instrumented at `TRACE` level.
 //!
 //!     **Example:**
 //!
@@ -325,6 +326,12 @@
 //! on another connection. Trying to do so will lead to an error. The driver won't tie statement
 //! to its connection in any way, but one can look on to the connection id, contained
 //! in the [`Statement`] structure.
+//!
+//! # Cursors
+//!
+//! `Queryable::open_cursor` opens a read-only server-side cursor. Its rows are fetched in batches
+//! using `Queryable::fetch_cursor`, and the connection is free for other queries between them.
+//! Cursor should be closed using `Queryable::close_cursor`.
 //!
 //! # Metadata limits
 //!
@@ -604,6 +611,9 @@ pub use self::queryable::{BinaryProtocol, TextProtocol};
 
 #[doc(inline)]
 pub use self::queryable::stmt::Statement;
+
+#[doc(inline)]
+pub use self::queryable::cursor::Cursor;
 
 #[doc(inline)]
 pub use self::conn::pool::Metrics;
